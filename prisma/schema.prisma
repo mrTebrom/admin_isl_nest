@@ -1,0 +1,277 @@
+// -------------------------------------------------------------
+// Prisma schema for ISL Auto Shop
+// Postgres + Prisma Client
+// -------------------------------------------------------------
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// -------------------------------------------------------------
+// Enums
+// -------------------------------------------------------------
+enum TokenType {
+  ACCESS
+  REFRESH
+}
+
+enum AttributeType {
+  BOOLEAN
+  STRING
+  NUMBER
+}
+
+// -------------------------------------------------------------
+// Auth & RBAC
+// -------------------------------------------------------------
+model User {
+  id       Int     @id @default(autoincrement())
+  email    String  @unique
+  phone    String  @unique
+  username String?
+  password String
+  avatar   String?
+
+  roleId Int
+  role   Role @relation(fields: [roleId], references: [id])
+
+  tokens Token[]
+}
+
+model Role {
+  id          Int     @id @default(autoincrement())
+  values      String  @unique // оставил как у тебя
+  description String?
+  users       User[]
+}
+
+model Token {
+  id        Int       @id @default(autoincrement())
+  userId    Int
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  token     String    @unique
+  createdAt DateTime  @default(now())
+  expiresAt DateTime?
+  type      TokenType @default(REFRESH)
+
+  @@index([userId])
+  @@unique([userId, type]) // ← ВАЖНО: это нужно для upsert по userId+type
+}
+
+
+// -------------------------------------------------------------
+// Catalog: Categories, Products, Attributes (EAV)
+// -------------------------------------------------------------
+model Category {
+  id   Int    @id @default(autoincrement())
+  icon String
+  name String @unique
+
+  products   Product[]
+  attributes CategoryAttribute[]
+}
+
+model Product {
+  id          Int      @id @default(autoincrement())
+  images      String[] @default([]) // удобнее хранить пустой массив по умолчанию
+  title       String
+  description String?
+  price       Decimal  @default(0) @db.Decimal(12, 2)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  // Варианты V2 (храним отдельно, не как отдельные товары)
+  variantsV2     ProductVariant[]
+
+  leader LeaderProduct?
+
+  categoryId Int
+  category   Category @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+
+  attributeValues ProductAttributeValue[]
+
+  @@index([categoryId])
+}
+
+// Отдельная таблица вариантов товара (только название и цена)
+model ProductVariant {
+  id        Int      @id @default(autoincrement())
+  productId Int
+  product   Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  variantName String
+  price       Decimal @db.Decimal(12, 2)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([productId])
+}
+
+// Справочник атрибутов (что это за атрибут)
+model Attribute {
+  id   Int           @id @default(autoincrement())
+  code String        @unique // напр. "color", "isWaterproof", "weight"
+  name String
+  type AttributeType
+  unit String? // для NUMBER: "г", "мм" и т.п.
+
+  // валидаторы/подсказки
+  stringOptions String[] @default([]) // ПУСТОЙ МАССИВ = нет ограничений
+  minNumber     Float? // мин. значение для NUMBER
+  maxNumber     Float? // макс. значение для NUMBER
+  stepNumber    Float? // шаг для NUMBER
+
+  categories CategoryAttribute[]
+  values     ProductAttributeValue[]
+}
+
+// Связь "какая категория использует какой атрибут"
+model CategoryAttribute {
+  categoryId   Int
+  attributeId  Int
+  isRequired   Boolean @default(false)
+  isFilterable Boolean @default(true)
+  sortOrder    Int     @default(0)
+
+  category  Category  @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+  attribute Attribute @relation(fields: [attributeId], references: [id], onDelete: Cascade)
+
+  @@id([categoryId, attributeId])
+  @@index([attributeId])
+  @@index([categoryId, sortOrder])
+}
+
+// Значение атрибута для конкретного товара
+// Ровно одно из *_Value заполнено, тип дублируем для простых проверок/индексов
+model ProductAttributeValue {
+  id          Int           @id @default(autoincrement())
+  productId   Int
+  attributeId Int
+  type        AttributeType
+
+  boolValue   Boolean?
+  stringValue String?
+  numberValue Float?
+
+  product   Product   @relation(fields: [productId], references: [id], onDelete: Cascade)
+  attribute Attribute @relation(fields: [attributeId], references: [id], onDelete: Cascade)
+
+  @@unique([productId, attributeId])
+  @@index([attributeId])
+  @@index([attributeId, stringValue])
+  @@index([attributeId, numberValue])
+  @@index([attributeId, boolValue])
+}
+
+// -------------------------------------------------------------
+// Marketing / UI Blocks
+// -------------------------------------------------------------
+model Brand {
+  id    Int    @id @default(autoincrement())
+  name  String
+  image String
+}
+
+model Slider {
+  id    Int    @id @default(autoincrement())
+  image String
+  link  String
+  alt   String
+}
+
+// Топ/лидеры: порядок на витрине
+model LeaderProduct {
+  id        Int     @id @default(autoincrement())
+  productId Int     @unique
+  product   Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+  order     Int     @unique
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([order])
+}
+
+
+
+// Orders
+enum OrderStatus {
+  NEW
+  IN_PROGRESS
+  DONE
+  CANCELED
+}
+
+model Order {
+  id           Int          @id @default(autoincrement())
+  orderNo      String       @unique        // удобный номер заказа для людей, генерим в сервисе
+  status       OrderStatus  @default(NEW)
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+
+  // Клиентские поля
+  customerName String
+  phone        String
+  email        String?
+  comment      String?
+  address      String?
+
+  // Деньги (KZT)
+  subtotal     Decimal      @db.Decimal(12,2)
+  shipping     Decimal      @db.Decimal(12,2)
+  total        Decimal      @db.Decimal(12,2)
+
+  items        OrderItem[]
+
+  // Telegram связка
+  tgChatId     String?      // куда отправили
+  tgMessageId  String?      // id сообщения, чтобы редактировать/перерисовывать
+  takenByTgId  String?      // кто взял в работу (telegram user id)
+  closedByTgId String?      // кто закрыл
+
+  @@index([status])
+  @@index([createdAt])
+}
+
+model OrderItem {
+  id           Int     @id @default(autoincrement())
+  orderId      Int
+  productId    Int
+  title        String
+  qty          Int
+  price        Decimal @db.Decimal(12,2) // цена за единицу
+  image        String?
+
+  order        Order   @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  // Для быстрого списка
+  @@index([orderId])
+}
+
+enum DiscontType {
+  discont     // показываем скидку
+  invisible   // «скрытая» скидка (уменьшаем цену без маркера)
+}
+
+enum DiscountMode {
+  PERCENT
+  FIXED
+}
+
+model GlobalDiscont {
+  id           Int          @id @default(autoincrement())
+  discont      DiscontType  @default(discont)
+  discountMode DiscountMode @default(PERCENT) @map("mode") // ← ВАЖНО
+  value        Decimal      @db.Decimal(12,2)
+  isActive     Boolean      @default(false)
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+
+  @@index([isActive])
+}
